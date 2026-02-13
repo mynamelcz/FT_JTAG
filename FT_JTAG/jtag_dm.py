@@ -88,7 +88,7 @@ class JTAG_DM():
     def dm_r_dmstatus(self):
         self.tap.dtm_dmi_op_flush()
         self.tap.dtm_dmi_read(addr=RISCV_DM_STATUS)
-        dmstatus = self.tap.dtm_dmi_op_flush()[0]
+        dmstatus = self._safe_dmi_flush("dm_r_dmstatus")[0]
         self.v_dmstatus = dmstatus
         self.v_dmstatus_version = (dmstatus >> 0) & 0xf
         self.v_dmstatus_confstrptrvalid = (dmstatus >> 4) & 0x1
@@ -124,7 +124,7 @@ class JTAG_DM():
     def dm_r_hartinfo(self):
         self.tap.dtm_dmi_op_flush()
         self.tap.dtm_dmi_read(addr=RISCV_DM_HART_INFO)
-        hartinfo = self.tap.dtm_dmi_op_flush()[0]
+        hartinfo = self._safe_dmi_flush("dm_r_hartinfo")[0]
         self.v_hartinfo = hartinfo
         self.v_hartinfo_dataaddr = (hartinfo >> 0) & 0xfff
         self.v_hartinfo_datasize = (hartinfo >> 12) & 0xf
@@ -140,7 +140,7 @@ class JTAG_DM():
     def dm_r_abstractcs(self):
         self.tap.dtm_dmi_op_flush()
         self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
-        abstractcs = self.tap.dtm_dmi_op_flush()[0]
+        abstractcs = self._safe_dmi_flush("dm_r_abstractcs")[0]
         self.v_abstractcs = abstractcs
         self.v_abstractcs_datacount = (abstractcs >> 0) & 0xf
         self.v_abstractcs_cmderr = (abstractcs >> 8) & 0x7
@@ -156,7 +156,7 @@ class JTAG_DM():
     def dm_r_sbcs(self):
         self.tap.dtm_dmi_op_flush()
         self.tap.dtm_dmi_read(addr=RISCV_DM_SB_CS)
-        sbcs = self.tap.dtm_dmi_op_flush()[0]
+        sbcs = self._safe_dmi_flush("dm_r_sbcs")[0]
         self.v_sbcs = sbcs
         self.v_sbcs_sbaccess8 = (sbcs >> 0) & 0x1  # 表示 是否支持 8 位总线访问
         self.v_sbcs_sbaccess16 = (sbcs >> 1) & 0x1  # 表示 是否支持 16 位总线访问
@@ -244,6 +244,24 @@ class JTAG_DM():
             return False
 
         return True
+
+    def _safe_dmi_flush(self, method_name=""):
+        """
+        安全地执行 dtm_dmi_op_flush 并返回结果
+
+        Args:
+            method_name: 调用者方法名，用于错误信息
+
+        Returns:
+            list: DMI 操作结果，非空列表
+
+        Raises:
+            Exception: 当返回空列表时
+        """
+        result = self.tap.dtm_dmi_op_flush()
+        if not result:
+            raise Exception(f"DMI operation failed to return data: {method_name}")
+        return result
 
     #######   abstract functions  #########
     def dm_w_abstract_cmd(self, cmdtype, control):
@@ -352,7 +370,7 @@ class JTAG_DM():
         self.dm_w_datax(index=0, data=data)
         self.dm_abstract_access_register(regno=addr, write=1, transfer=1, postexec=0, size=2)
         self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
-        abstractcs = self.tap.dtm_dmi_op_flush()[0]
+        abstractcs = self._safe_dmi_flush("write_core_reg")[0]
         if not self.__check_abstractcs(abstractcs):
             raise Exception(f"cmderr {hex(abstractcs)}")
 
@@ -368,7 +386,7 @@ class JTAG_DM():
         self.dm_abstract_access_register(regno=addr, write=0, transfer=1, postexec=0, size=2)
         self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
         self.dm_r_datax(index=0)
-        res = self.tap.dtm_dmi_op_flush()
+        res = self._safe_dmi_flush("read_core_reg")
         regdata = res[1]
         abstractcs = res[0]
         if not self.__check_abstractcs(abstractcs):
@@ -388,7 +406,7 @@ class JTAG_DM():
             self.dm_w_datax(index=0, data=data_list[0])
             self.dm_abstract_access_register(regno=addr, write=1, transfer=1, postexec=0, size=2)
             self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
-            abstractcs = self.tap.dtm_dmi_op_flush()[0]
+            abstractcs = self._safe_dmi_flush("write_core_regs")[0]
             if not self.__check_abstractcs(abstractcs):
                 raise Exception(f"cmderr {hex(abstractcs)}")
         else:
@@ -400,7 +418,7 @@ class JTAG_DM():
                 self.dm_abstract_access_register(regno=addr + index, write=1, transfer=1, postexec=0, size=2)
             self.dm_w_abstractauto(autoexecprogbuf=0, autoexecdata=0)
             self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
-            abstractcs = self.tap.dtm_dmi_op_flush()[0]
+            abstractcs = self._safe_dmi_flush("write_core_regs")[0]
             if not self.__check_abstractcs(abstractcs):
                 raise Exception(f"cmderr {hex(abstractcs)}")
 
@@ -417,7 +435,7 @@ class JTAG_DM():
             self.dm_abstract_access_register(regno=addr, write=0, transfer=1, postexec=0, size=2)
             self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
             self.dm_r_datax(index=0)
-            res = self.tap.dtm_dmi_op_flush()
+            res = self._safe_dmi_flush("read_core_regs")
             regdata = res[1]
             abstractcs = res[0]
             if not self.__check_abstractcs(abstractcs):
@@ -432,7 +450,7 @@ class JTAG_DM():
             self.dm_w_abstractauto(autoexecprogbuf=0, autoexecdata=0)
             self.dm_r_datax(index=0)
             self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
-            regs = self.tap.dtm_dmi_op_flush()
+            regs = self._safe_dmi_flush("read_core_regs")
             if (len(regs) != (reglen + 1)):
                 raise Exception(f"read_core_GPRs ERR")
             abstractcs = regs[reglen]
@@ -450,7 +468,7 @@ class JTAG_DM():
             self.dm_abstract_access_memory(write=0, aampostincrement=0, aamsize=aamsize, aamvirtual=0)
             self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
             self.dm_r_datax(index=0)
-            res = self.tap.dtm_dmi_op_flush()
+            res = self._safe_dmi_flush("read_memory_byAbstract")
             regdata = res[1]
             abstractcs = res[0]
             if not self.__check_abstractcs(abstractcs):
@@ -474,7 +492,7 @@ class JTAG_DM():
             self.dm_w_datax(index=1, data=addr)
             self.dm_r_datax(index=0)
             self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
-            res = self.tap.dtm_dmi_op_flush()
+            res = self._safe_dmi_flush("read_memory_byAbstract")
             abstractcs = res[0]
             if not self.__check_abstractcs(abstractcs):
                 raise Exception(f"cmderr {hex(abstractcs)}")
@@ -489,7 +507,7 @@ class JTAG_DM():
             self.dm_w_datax(index=0, data=data_list[0])
             self.dm_abstract_access_memory(write=1, aampostincrement=0, aamsize=aamsize, aamvirtual=0)
             self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
-            res = self.tap.dtm_dmi_op_flush()
+            res = self._safe_dmi_flush("write_memory_byAbstract")
             abstractcs = res[0]
             if not self.__check_abstractcs(abstractcs):
                 raise Exception(f"cmderr {hex(abstractcs)}")
@@ -502,7 +520,7 @@ class JTAG_DM():
                 self.dm_w_datax(index=0, data=tmp)
             self.dm_w_abstractauto(autoexecprogbuf=0, autoexecdata=0)
             self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
-            abstractcs = self.tap.dtm_dmi_op_flush()[0]
+            abstractcs = self._safe_dmi_flush("write_memory_byAbstract")[0]
             if not self.__check_abstractcs(abstractcs):
                 raise Exception("cmderr")
 
@@ -513,7 +531,7 @@ class JTAG_DM():
             self.dm_w_sbaddressx(index=0, data=addr)
             self.dm_r_sbdatax(index=0)
             self.tap.dtm_dmi_read(addr=RISCV_DM_SB_CS)
-            res = self.tap.dtm_dmi_op_flush()
+            res = self._safe_dmi_flush("read_memory_bySysbus")
             regdata = res[0]
             sbcs = res[1]
             if not self.__check_sbcs(sbcs):
@@ -536,7 +554,7 @@ class JTAG_DM():
             self.dm_w_sbaddressx(index=0, data=addr)
             self.dm_r_sbdatax(index=0)
             self.tap.dtm_dmi_read(addr=RISCV_DM_SB_CS)
-            res = self.tap.dtm_dmi_op_flush()
+            res = self._safe_dmi_flush("read_memory_bySysbus")
             sbcs = res[1]
             if not self.__check_sbcs(sbcs):
                 raise Exception(f"sberror {hex(sbcs)}")
@@ -550,7 +568,7 @@ class JTAG_DM():
             self.dm_w_sbaddressx(index=0, data=addr)
             self.dm_w_sbdatax(index=0, data=data_list[0])
             self.tap.dtm_dmi_read(addr=RISCV_DM_SB_CS)
-            sbcs = self.tap.dtm_dmi_op_flush()[0]
+            sbcs = self._safe_dmi_flush("write_memory_bySysbus")[0]
             if not self.__check_sbcs(sbcs):
                 raise Exception(f"sberror {hex(sbcs)}")
         else:
@@ -559,7 +577,7 @@ class JTAG_DM():
             for tmp in data_list:
                 self.dm_w_sbdatax(index=0, data=tmp)
             self.tap.dtm_dmi_read(addr=RISCV_DM_SB_CS)
-            sbcs = self.tap.dtm_dmi_op_flush()[0]
+            sbcs = self._safe_dmi_flush("write_memory_bySysbus")[0]
             if not self.__check_sbcs(sbcs):
                 raise Exception(f"sberror {hex(sbcs)}")
 

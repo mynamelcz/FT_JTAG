@@ -132,8 +132,9 @@ class RV_JTAG():
 
         释放 USB 设备资源并清空调试模块对象
         """
-        self.dm.ft.ft.close()
-        self.dm = None
+        if self.dm is not None:
+            self.dm.ft.ft.close()
+            self.dm = None
 
     def connet_cpu(self):
         """
