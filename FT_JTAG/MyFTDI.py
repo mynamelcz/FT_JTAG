@@ -14,7 +14,8 @@ FTDI_MODE_CBUS_BITBANG = 0x20
 FTDI_MODE_SINGLE_CHANNEL_SYNC245FIFO = 0x40
 
 FTDI_TIMEOUT = 2000  # Timeout for read/write operations (msec)
-FTDI_LATENCY = 16  # Latency for transferring data
+FTDI_LATENCY = 2  # Latency for transferring data
+FTDI_USB_BUFFER_SIZE = 0x10000
 
 DRIVER_TYPE_LIB_WIN = 0
 DRIVER_TYPE_FT_D2XX = 1
@@ -32,11 +33,25 @@ def print_run_time(func):
 
 
 class MyFTOP(object):
-    def __init__(self):
+    def __init__(self, latency_ms=FTDI_LATENCY, usb_buffer_size=FTDI_USB_BUFFER_SIZE):
         self.tx_data_buffer = bytearray()
-        self.rx_data_buffer = []
+        self.rx_data_buffer = bytearray()
         self.PORT_TAB = {}
         self.isReady = False
+        self.latency_ms = latency_ms
+        self.usb_buffer_size = usb_buffer_size
+
+    def configure_transport(self, latency_ms=None, usb_buffer_size=None):
+        if latency_ms is not None:
+            self.latency_ms = latency_ms
+        if usb_buffer_size is not None:
+            self.usb_buffer_size = usb_buffer_size
+
+    @staticmethod
+    def _coerce_write_buffer(data):
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            return data
+        return bytes(data)
 
     def open_ftd2xx_device(self, serial=None, description=None):
         try:
@@ -65,25 +80,27 @@ class MyFTOP(object):
             pass
 
     def write_usb(self, data_list):
-        self.ft.write(bytes(data_list))
+        self.ft.write(self._coerce_write_buffer(data_list))
 
     def read_usb(self, rlen):
+        if rlen <= 0:
+            return bytearray()
         data = self.ft.read(rlen)
-        return list(data)
+        return bytearray(data)
 
     def write_read_usb(self, data_list, rlen):
-        self.ft.write(bytes(data_list))
+        self.ft.write(self._coerce_write_buffer(data_list))
+        if rlen <= 0:
+            return bytearray()
         data = self.ft.read(rlen)
-        return list(data)
+        return bytearray(data)
 
     def data_flush(self, tx_data=None):
-        if tx_data is None:
-            send_data = bytes(self.tx_data_buffer)
-        else:
-            send_data = bytes(self.tx_data_buffer) + bytes(tx_data)
-        if len(send_data):
-            self.write_usb(send_data)
-        self.tx_data_buffer.clear()
+        if tx_data is not None:
+            self.tx_data_buffer.extend(tx_data)
+        if self.tx_data_buffer:
+            self.write_usb(self.tx_data_buffer)
+            self.tx_data_buffer.clear()
 
     def write_data(self, data, wbuf_flag=1):
         if wbuf_flag:
@@ -127,13 +144,14 @@ class MyFTOP(object):
             hz = int(12000000 / (1 + div) / 2)
         self.data_flush()
 
-    def mpss_init(self):
+    def mpss_init(self, latency_ms=None, usb_buffer_size=None):
+        self.configure_transport(latency_ms=latency_ms, usb_buffer_size=usb_buffer_size)
         self.ft.setTimeouts(FTDI_TIMEOUT, FTDI_TIMEOUT)
-        self.ft.setLatencyTimer(FTDI_LATENCY)
+        self.ft.setLatencyTimer(self.latency_ms)
         self.ft.setBitMode(0, 0)
         self.ft.setBitMode(0x0, FTDI_MODE_MPSSE)
         self.ft.purge(FTDEF.PURGE_TX | FTDEF.PURGE_RX)
-        self.ft.setUSBParameters(0x10000, 0x10000)
+        self.ft.setUSBParameters(self.usb_buffer_size, self.usb_buffer_size)
 
     #############################################################################
     def readport_L(self):

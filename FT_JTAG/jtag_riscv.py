@@ -6,7 +6,7 @@ RISC-V JTAG 调试接口模块
 """
 
 import time
-from FT_JTAG.MyFTDI import MyFTOP, print_run_time
+from FT_JTAG.MyFTDI import MyFTOP, print_run_time, FTDI_LATENCY, FTDI_USB_BUFFER_SIZE
 from FT_JTAG.jtag_dm import JTAG_DM, USB_DRV_FTD2XX, USB_DRV_MYUSB
 from FT_JTAG.riscv_encoding import *
 from FT_JTAG.jtag_log import *
@@ -75,6 +75,7 @@ class RV_JTAG():
         self.LOG_LVEL_NOTSET = 0     # 未设置
 
         # 设备信息
+        self.dm = None
         self.inf_sbasize = 0  # system bus 位宽，为0表示不支持 system bus
         self.inf_manufld = 0  # 厂家ID
 
@@ -106,7 +107,10 @@ class RV_JTAG():
                   ft_serial: str = None,
                   ft_description: str = None,
                   khz=1000,
-                  cjtag_en: bool = False):
+                  cjtag_en: bool = False,
+                  latency_ms=FTDI_LATENCY,
+                  usb_buffer_size=FTDI_USB_BUFFER_SIZE,
+                  activity_led=False):
         """
         打开 JTAG 调试链接
 
@@ -116,14 +120,19 @@ class RV_JTAG():
             ft_description: FTDI 设备描述字符串
             khz: JTAG 时钟频率（单位：kHz），默认 1000kHz
             cjtag_en: 是否启用 cJTAG 模式，默认 False
+            latency_ms: FTDI 读写延迟，默认 2ms
+            usb_buffer_size: FTDI USB 收发缓冲大小
+            activity_led: 是否在大批量传输时闪烁活动灯
 
         Raises:
             Exception: 链接打开失败时抛出异常
         """
         try:
             self.dm = JTAG_DM(usb_drv=usb_drv, ft_serial=ft_serial, ft_description=ft_description, khz=khz,
-                              cjtag_en=cjtag_en)
+                              cjtag_en=cjtag_en, latency_ms=latency_ms,
+                              usb_buffer_size=usb_buffer_size, activity_led=activity_led)
         except Exception as msg:
+            self.dm = None
             raise Exception(f"Link Open Err:{msg}")
 
     def close_link(self):
@@ -132,8 +141,15 @@ class RV_JTAG():
 
         释放 USB 设备资源并清空调试模块对象
         """
-        if self.dm is not None:
-            self.dm.ft.ft.close()
+        if self.dm is None:
+            return
+
+        try:
+            ft_op = getattr(self.dm, "ft", None)
+            ft_handle = getattr(ft_op, "ft", None)
+            if ft_handle is not None:
+                ft_handle.close()
+        finally:
             self.dm = None
 
     def connet_cpu(self):
@@ -306,6 +322,8 @@ class RV_JTAG():
             addr: 内存地址（需要 4 字节对齐）
             data_list: 要写入的 32 位数据列表
         """
+        if not data_list:
+            return
         if self.inf_sbasize:
             self.dm.write_memory_bySysbus(sbaccess=2, addr=addr, data_list=data_list)
         else:
@@ -325,6 +343,8 @@ class RV_JTAG():
         Returns:
             list: 32 位数据列表
         """
+        if rlen <= 0:
+            return []
         if self.inf_sbasize:
             data = self.dm.read_memory_bySysbus(sbaccess=2, addr=addr, rlen=rlen)
         else:
@@ -341,6 +361,8 @@ class RV_JTAG():
             addr: 内存地址（需要 2 字节对齐）
             data_list: 要写入的 16 位数据列表
         """
+        if not data_list:
+            return
         if self.inf_sbasize:
             self.dm.write_memory_bySysbus(sbaccess=1, addr=addr, data_list=data_list)
         else:
@@ -359,6 +381,8 @@ class RV_JTAG():
         Returns:
             list: 16 位数据列表
         """
+        if rlen <= 0:
+            return []
         if self.inf_sbasize:
             data = self.dm.read_memory_bySysbus(sbaccess=1, addr=addr, rlen=rlen)
         else:
@@ -375,6 +399,8 @@ class RV_JTAG():
             addr: 内存地址（无对齐要求）
             data_list: 要写入的 8 位数据列表
         """
+        if not data_list:
+            return
         if self.inf_sbasize:
             self.dm.write_memory_bySysbus(sbaccess=0, addr=addr, data_list=data_list)
         else:
@@ -393,6 +419,8 @@ class RV_JTAG():
         Returns:
             list: 8 位数据列表
         """
+        if rlen <= 0:
+            return []
         if self.inf_sbasize:
             data = self.dm.read_memory_bySysbus(sbaccess=0, addr=addr, rlen=rlen)
         else:
@@ -415,24 +443,27 @@ class RV_JTAG():
         Returns:
             list: 字节数据列表
         """
-        # 计算 4 字节对齐的边界地址
-        word_addr0 = (addr + 3) & 0xFFFFFFFFC  # 向上对齐到 4 字节边界
-        word_addr1 = (addr + blen) & 0xFFFFFFFFC  # 结束地址向下对齐到 4 字节边界
+        if blen < 0:
+            raise ValueError("blen must be >= 0")
+        if blen == 0:
+            return []
 
-        # 计算各部分的字节数
-        byte_num1 = word_addr0 - addr  # 起始未对齐部分的字节数
-        byte_num2 = (addr + blen) - word_addr1  # 结尾未对齐部分的字节数
-        word_num = (word_addr1 - word_addr0) >> 2  # 中间对齐部分的字数（除以4）
+        lead_bytes = min((-addr) % 4, blen)
+        aligned_addr = addr + lead_bytes
+        remaining = blen - lead_bytes
+        word_num = remaining >> 2
+        tail_bytes = remaining & 0x3
+        tail_addr = aligned_addr + (word_num << 2)
 
         data_bytes = []
 
         # 读取起始未对齐部分（使用 8 位访问）
-        if byte_num1 != 0:
-            data_bytes += self.read_mem8(addr, byte_num1)
+        if lead_bytes:
+            data_bytes += self.read_mem8(addr, lead_bytes)
 
         # 读取中间对齐部分（使用 32 位访问以提高效率）
-        if word_num != 0:
-            wdatas = self.read_mem32(word_addr0, word_num)
+        if word_num:
+            wdatas = self.read_mem32(aligned_addr, word_num)
             # 将 32 位数据拆分为字节
             for tmp in wdatas:
                 data_bytes.append((tmp >> 0) & 0xff)   # 字节 0
@@ -441,8 +472,8 @@ class RV_JTAG():
                 data_bytes.append((tmp >> 24) & 0xff)  # 字节 3
 
         # 读取结尾未对齐部分（使用 8 位访问）
-        if byte_num2:
-            data_bytes += self.read_mem8(word_addr1, byte_num2)
+        if tail_bytes:
+            data_bytes += self.read_mem8(tail_addr, tail_bytes)
 
         return data_bytes
 
@@ -459,28 +490,26 @@ class RV_JTAG():
             addr: 起始内存地址（无对齐要求）
             bdata: 要写入的字节数据列表
         """
-        # 确保所有数据都是有效的字节值（0-255）
-        for index in range(len(bdata)):
-            bdata[index] &= 0xff
+        bdata = [(value & 0xff) for value in bdata]
+        if not bdata:
+            return
 
-        # 计算 4 字节对齐的边界地址
-        word_addr0 = (addr + 3) & 0xFFFFFFFFC  # 向上对齐到 4 字节边界
-        word_addr1 = (addr + len(bdata)) & 0xFFFFFFFFC  # 结束地址向下对齐到 4 字节边界
-
-        # 计算各部分的字节数
-        byte_num1 = word_addr0 - addr  # 起始未对齐部分的字节数
-        byte_num2 = (addr + len(bdata)) - word_addr1  # 结尾未对齐部分的字节数
-        word_num = (word_addr1 - word_addr0) >> 2  # 中间对齐部分的字数（除以4）
+        lead_bytes = min((-addr) % 4, len(bdata))
+        aligned_addr = addr + lead_bytes
+        remaining = len(bdata) - lead_bytes
+        word_num = remaining >> 2
+        tail_bytes = remaining & 0x3
+        tail_addr = aligned_addr + (word_num << 2)
 
         index = 0
 
         # 写入起始未对齐部分（使用 8 位访问）
-        if byte_num1 != 0:
-            self.write_mem8(addr, bdata[0:byte_num1])
-            index += byte_num1
+        if lead_bytes:
+            self.write_mem8(addr, bdata[0:lead_bytes])
+            index += lead_bytes
 
         # 写入中间对齐部分（使用 32 位访问以提高效率）
-        if word_num != 0:
+        if word_num:
             wdatas = []
             # 将字节数据组合成 32 位字
             for _ in range(word_num):
@@ -488,11 +517,11 @@ class RV_JTAG():
                 index += 4
                 wdatas.append(wtmp)
 
-            self.write_mem32(word_addr0, wdatas)
+            self.write_mem32(aligned_addr, wdatas)
 
         # 写入结尾未对齐部分（使用 8 位访问）
-        if byte_num2:
-            self.write_mem8(word_addr1, bdata[index:index + byte_num2])
+        if tail_bytes:
+            self.write_mem8(tail_addr, bdata[index:index + tail_bytes])
 
     # ==================== 状态查询增强 API ====================
 

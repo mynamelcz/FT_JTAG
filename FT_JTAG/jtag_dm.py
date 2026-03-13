@@ -1,5 +1,5 @@
 import time
-from FT_JTAG.MyFTDI import MyFTOP
+from FT_JTAG.MyFTDI import MyFTOP, FTDI_LATENCY, FTDI_USB_BUFFER_SIZE
 from FT_JTAG.jtag_tap import JTAG_TAP
 from FT_JTAG.cjtag_tap import cJTAG_TAP
 from FT_JTAG.jtag_def import *
@@ -38,17 +38,18 @@ class JTAG_DM():
     }
 
     def __init__(self, usb_drv=USB_DRV_FTD2XX, ft_serial: str = None, ft_description: str = None, khz=1000,
-                 cjtag_en: bool = False):
+                 cjtag_en: bool = False, latency_ms=FTDI_LATENCY, usb_buffer_size=FTDI_USB_BUFFER_SIZE,
+                 activity_led=False):
         try:
             if usb_drv == USB_DRV_FTD2XX:
-                self.ft = MyFTOP()
+                self.ft = MyFTOP(latency_ms=latency_ms, usb_buffer_size=usb_buffer_size)
             else:
                 raise Exception(f"Link Open Err :usb_drv ")
             self.ft.open_ftd2xx_device(serial=ft_serial, description=ft_description)
             if cjtag_en:
-                self.tap = cJTAG_TAP(ft=self.ft, clk_hz=khz * 1000)
+                self.tap = cJTAG_TAP(ft=self.ft, clk_hz=khz * 1000, activity_led=activity_led)
             else:
-                self.tap = JTAG_TAP(ft=self.ft, clk_hz=khz * 1000)
+                self.tap = JTAG_TAP(ft=self.ft, clk_hz=khz * 1000, activity_led=activity_led)
         except Exception as msg:
             print(msg)
             raise Exception(f"Link Open Err:{msg}")
@@ -463,6 +464,8 @@ class JTAG_DM():
         # :param aamsize:             0: 8bits  1: 16bits  2: 32bits  3: 64bits
         if aamsize > 2:
             raise Exception(f"aamsize err")
+        if rlen <= 0:
+            return []
         if rlen == 1:
             self.dm_w_datax(index=1, data=addr)
             self.dm_abstract_access_memory(write=0, aampostincrement=0, aamsize=aamsize, aamvirtual=0)
@@ -475,32 +478,33 @@ class JTAG_DM():
                 raise Exception(f"cmderr {hex(abstractcs)}")
             return [regdata]
         else:
-            # Optimized batch read: setup abstract command, then read all data at once
             self.dm_w_abstractauto(autoexecprogbuf=0, autoexecdata=1)  # re-execute the cmd when data0 accessed
             self.dm_w_datax(index=1, data=addr)
             self.dm_abstract_access_memory(write=0, aampostincrement=1, aamsize=aamsize, aamvirtual=0)
 
-            # Flush the setup operations
             self.tap.dtm_dmi_op_flush()
 
-            # Read all data values using batch DMI read
             addr_list = [RISCV_DM_DATA0] * (rlen - 1)
             data_results = self.tap.dtm_dmi_read_batch(addr_list)
+            if len(data_results) != (rlen - 1):
+                raise Exception("read_memory_byAbstract ERR")
 
-            # Disable autoexec and check final status
             self.dm_w_abstractauto(autoexecprogbuf=0, autoexecdata=0)
-            self.dm_w_datax(index=1, data=addr)
             self.dm_r_datax(index=0)
             self.tap.dtm_dmi_read(addr=RISCV_DM_ABSTRACT_CS)
             res = self._safe_dmi_flush("read_memory_byAbstract")
-            abstractcs = res[0]
+            final_data = res[0]
+            abstractcs = res[1]
             if not self.__check_abstractcs(abstractcs):
                 raise Exception(f"cmderr {hex(abstractcs)}")
 
+            data_results.append(final_data)
             return data_results
 
     def write_memory_byAbstract(self, aamsize, addr, data_list):
         # :param aamsize:             0: 8bits  1: 16bits  2: 32bits  3: 64bits
+        if not data_list:
+            return
 
         if len(data_list) == 1:
             self.dm_w_datax(index=1, data=addr)
@@ -526,6 +530,8 @@ class JTAG_DM():
 
     def read_memory_bySysbus(self, sbaccess, addr, rlen=1):
         # :param sbaccess:             0: 8bits  1: 16bits  2: 32bits  3: 64bits
+        if rlen <= 0:
+            return []
         if rlen == 1:
             self.dm_w_scbcs(sbaccess=sbaccess, sbreadondata=0, sbreadonaddr=1, sbautoincrement=0)
             self.dm_w_sbaddressx(index=0, data=addr)
@@ -538,31 +544,32 @@ class JTAG_DM():
                 raise Exception(f"sberror {hex(sbcs)}")
             return [regdata]
         else:
-            # Optimized batch read: configure SB, then read all data at once
             self.dm_w_scbcs(sbaccess=sbaccess, sbreadondata=1, sbreadonaddr=1, sbautoincrement=1)
             self.dm_w_sbaddressx(index=0, data=addr)
 
-            # Flush the setup operations
             self.tap.dtm_dmi_op_flush()
 
-            # Read all data values using batch DMI read
             addr_list = [RISCV_DM_SB_DATA0] * (rlen - 1)
             data_results = self.tap.dtm_dmi_read_batch(addr_list)
+            if len(data_results) != (rlen - 1):
+                raise Exception("read_memory_bySysbus ERR")
 
-            # Check final status
             self.dm_w_scbcs(sbaccess=sbaccess, sbreadondata=0, sbreadonaddr=0, sbautoincrement=0)
-            self.dm_w_sbaddressx(index=0, data=addr)
             self.dm_r_sbdatax(index=0)
             self.tap.dtm_dmi_read(addr=RISCV_DM_SB_CS)
             res = self._safe_dmi_flush("read_memory_bySysbus")
+            final_data = res[0]
             sbcs = res[1]
             if not self.__check_sbcs(sbcs):
                 raise Exception(f"sberror {hex(sbcs)}")
 
+            data_results.append(final_data)
             return data_results
 
     def write_memory_bySysbus(self, sbaccess, addr, data_list):
         # :param sbaccess:             0: 8bits  1: 16bits  2: 32bits  3: 64bits
+        if not data_list:
+            return
         if len(data_list) == 1:
             self.dm_w_scbcs(sbaccess=sbaccess, sbreadondata=0, sbreadonaddr=0, sbautoincrement=0)
             self.dm_w_sbaddressx(index=0, data=addr)

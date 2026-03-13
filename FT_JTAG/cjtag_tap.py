@@ -1,10 +1,12 @@
 from FT_JTAG.MyFTDI import MyFTOP
 from FT_JTAG.jtag_log import *
-from FT_JTAG.utils import split_list
 
 
 class cJTAG_TAP():
-    def __init__(self, ft: MyFTOP, clk_hz):
+    DMI_TX_BYTES_PER_OP = 794
+    DMI_RX_BYTES_PER_OP = 46
+
+    def __init__(self, ft: MyFTOP, clk_hz, activity_led=False):
         self.ft = ft
         if not self.ft.isReady:
             raise Exception("FT Device Not Open")
@@ -20,6 +22,14 @@ class cJTAG_TAP():
         self.DMI_OP_READ = 1
         self.DMI_OP_WRITE = 2
         self.dmi_op_list = []
+        self.dmi_op_tx_bytes = []
+        self.current_ir = None
+        self.activity_led = activity_led
+        usb_buffer_size = getattr(self.ft, "usb_buffer_size", 0x10000)
+        self.dmi_chunk_size = max(
+            self.DMI_TX_BYTES_PER_OP,
+            (usb_buffer_size // self.DMI_TX_BYTES_PER_OP) * self.DMI_TX_BYTES_PER_OP,
+        )
 
         self.jtag_2_cjtag()
 
@@ -49,6 +59,7 @@ class cJTAG_TAP():
             self.ft.pin_out_mode(name="TCK", odata=1, write_cfg=True)
         self.ft.pin_out_mode(name="TCK", odata=0, write_cfg=True)
         self.ft.data_flush()
+        self.current_ir = None
 
     def led_togle(self):
         if self.ft.pin_get_out_data("LED1") == 1:
@@ -89,6 +100,9 @@ class cJTAG_TAP():
         self.ft.clktms_nout_noread(length=2, byte1=0x1)
 
     def tap_shift_ir(self, ir):
+        ir &= 0x1f
+        if self.current_ir == ir:
+            return
         ir_bits = []
         for index in range(5):
             ir_bits.append((ir >> index) & 0x1)
@@ -97,6 +111,7 @@ class cJTAG_TAP():
             self.__ntdi_tms_tdo(tdi=bit, tms=0)
         self.__ntdi_tms_tdo(tdi=ir_bits[-1], tms=1)
         self.ft.clktms_nout_noread(length=2, byte1=0x1)
+        self.current_ir = ir
 
     ####################  DTM  ####################
     def dtm_idcode(self):
@@ -167,10 +182,12 @@ class cJTAG_TAP():
                         err 发生后需要向 dtmcs.dmireset 位写1 才能清除错误
         :return:
         '''
+        start_len = len(self.ft.tx_data_buffer)
         dr = (addr << 34) + (data << 2) + op
         self.tap_shift_ir(ir=0x11)
         self.tap_shift_dr_dmi(data=dr)
         self.dmi_op_list.append((op, addr, data))
+        self.dmi_op_tx_bytes.append(len(self.ft.tx_data_buffer) - start_len)
 
     def dtm_dmi_read(self, addr):
         self.__dtm_dmi(addr, 0, 1)
@@ -183,25 +200,56 @@ class cJTAG_TAP():
     def dtm_dmi_op_flush(self):
         '''  '''
         reg_data_list = []
-        ft_data = []
-        if not len(self.dmi_op_list):
+        ft_data = bytearray()
+        dmi_op_list_len = len(self.dmi_op_list)
+        if not dmi_op_list_len:
             return reg_data_list
         dmi_bits_num = 41 + 5
-        dmi_tx_bits_num = 794
-        if len(self.ft.tx_data_buffer) != len(self.dmi_op_list) * dmi_tx_bits_num:
+        dmi_op_tx_bytes = getattr(self, "dmi_op_tx_bytes", [])
+        if len(dmi_op_tx_bytes) != dmi_op_list_len:
+            op_tx_bytes = [self.DMI_TX_BYTES_PER_OP] * dmi_op_list_len
+        else:
+            op_tx_bytes = dmi_op_tx_bytes
+        if len(self.ft.tx_data_buffer) != sum(op_tx_bytes):
             raise Exception("dmi op list len err1")
-        expect_len = len(self.dmi_op_list) * dmi_bits_num
-        for index, wdata in split_list(self.ft.tx_data_buffer, dmi_tx_bits_num * 2000):
-            self.led_togle()
-            # print(f"index:{index} wdata {len(wdata)}")
-            r_len = int(len(wdata) / dmi_tx_bits_num * dmi_bits_num)
-            self.ft.write_usb(wdata)
-            tmp = self.ft.read_usb(r_len)
-            ft_data += tmp
-            if len(tmp) != r_len:
+        expect_len = dmi_op_list_len * self.DMI_RX_BYTES_PER_OP
+        tx_view = memoryview(self.ft.tx_data_buffer)
+        chunk_offset = 0
+        chunk_bytes = 0
+        chunk_ops = 0
+        for op_tx_len in op_tx_bytes:
+            if chunk_ops and (chunk_bytes + op_tx_len > self.dmi_chunk_size):
+                wdata = tx_view[chunk_offset:chunk_offset + chunk_bytes]
+                if self.activity_led:
+                    self.led_togle()
+                tmp = self.ft.write_read_usb(wdata, chunk_ops * self.DMI_RX_BYTES_PER_OP)
+                ft_data.extend(tmp)
+                if len(tmp) != chunk_ops * self.DMI_RX_BYTES_PER_OP:
+                    jtag_log.error(f"rxlen:{len(ft_data)} expect_len:{expect_len}")
+                    raise Exception("dmi op list len err3")
+                wdata.release()
+                chunk_offset += chunk_bytes
+                chunk_bytes = 0
+                chunk_ops = 0
+
+            chunk_bytes += op_tx_len
+            chunk_ops += 1
+
+        if chunk_ops:
+            wdata = tx_view[chunk_offset:chunk_offset + chunk_bytes]
+            if self.activity_led:
+                self.led_togle()
+            tmp = self.ft.write_read_usb(wdata, chunk_ops * self.DMI_RX_BYTES_PER_OP)
+            ft_data.extend(tmp)
+            if len(tmp) != chunk_ops * self.DMI_RX_BYTES_PER_OP:
                 jtag_log.error(f"rxlen:{len(ft_data)} expect_len:{expect_len}")
                 raise Exception("dmi op list len err3")
+            wdata.release()
+        tx_view.release()
+        tx_view = None
         self.ft.tx_data_buffer.clear()
+        if hasattr(self, "dmi_op_tx_bytes"):
+            self.dmi_op_tx_bytes.clear()
         self.ft.purge()
         if len(ft_data) != expect_len:
             jtag_log.error(f"rxlen:{len(ft_data)} expect_len:{expect_len}")
