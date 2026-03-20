@@ -29,5 +29,10 @@ setup(
     install_requires=[
         "ftd2xx>=1.3.0",
     ],
+    entry_points={
+        "console_scripts": [
+            "ft-jtag-debug-server=FT_JTAG.api_server:main",
+        ],
+    },
     keywords="JTAG RISC-V debug FTDI embedded",
 )

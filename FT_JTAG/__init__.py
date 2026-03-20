@@ -15,5 +15,7 @@ __version__ = "0.68"
 __author__ = "lcz"
 
 from .jtag_riscv import RV_JTAG
+from .api_server import create_server, serve
+from .image_loader import ImagePlan, ImageSegment, load_image_file
 
-__all__ = ['RV_JTAG']
+__all__ = ['RV_JTAG', 'create_server', 'serve', 'ImagePlan', 'ImageSegment', 'load_image_file']

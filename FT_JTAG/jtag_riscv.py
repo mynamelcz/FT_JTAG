@@ -8,6 +8,7 @@ RISC-V JTAG 调试接口模块
 import time
 from FT_JTAG.MyFTDI import MyFTOP, print_run_time, FTDI_LATENCY, FTDI_USB_BUFFER_SIZE
 from FT_JTAG.jtag_dm import JTAG_DM, USB_DRV_FTD2XX, USB_DRV_MYUSB
+from FT_JTAG.image_loader import load_image_file
 from FT_JTAG.riscv_encoding import *
 from FT_JTAG.jtag_log import *
 
@@ -79,6 +80,14 @@ class RV_JTAG():
         self.inf_sbasize = 0  # system bus 位宽，为0表示不支持 system bus
         self.inf_manufld = 0  # 厂家ID
 
+        self._cpu_connected = False
+        self._last_link_config = {}
+
+    def _require_link(self):
+        if self.dm is None:
+            raise RuntimeError("JTAG link is not open")
+        return self.dm
+
     @staticmethod
     def show_link_devices():
         """
@@ -128,11 +137,23 @@ class RV_JTAG():
             Exception: 链接打开失败时抛出异常
         """
         try:
+            self._last_link_config = {
+                "usb_drv": usb_drv,
+                "ft_serial": ft_serial,
+                "ft_description": ft_description,
+                "khz": khz,
+                "cjtag_en": cjtag_en,
+                "latency_ms": latency_ms,
+                "usb_buffer_size": usb_buffer_size,
+                "activity_led": activity_led,
+            }
             self.dm = JTAG_DM(usb_drv=usb_drv, ft_serial=ft_serial, ft_description=ft_description, khz=khz,
                               cjtag_en=cjtag_en, latency_ms=latency_ms,
                               usb_buffer_size=usb_buffer_size, activity_led=activity_led)
+            self._cpu_connected = False
         except Exception as msg:
             self.dm = None
+            self._cpu_connected = False
             raise Exception(f"Link Open Err:{msg}")
 
     def close_link(self):
@@ -151,6 +172,9 @@ class RV_JTAG():
                 ft_handle.close()
         finally:
             self.dm = None
+            self._cpu_connected = False
+            self.inf_sbasize = 0
+            self.inf_manufld = 0
 
     def connet_cpu(self):
         """
@@ -162,6 +186,7 @@ class RV_JTAG():
         3. 读取 hart 信息、抽象命令状态、系统总线状态
         4. 保存厂家 ID 和系统总线位宽信息
         """
+        self._require_link()
         self.dm.dm_r_idcode()
         # dmohardresert = 1  dmirest = 1  复位 Debug Module 和 DMI
         self.dm.dm_dtmcs(dr=(1 << 17) | (1 << 16))
@@ -170,6 +195,7 @@ class RV_JTAG():
         self.dm.dm_r_sbcs()
         self.inf_manufld = self.dm.v_idcode_Manufld
         self.inf_sbasize = self.dm.v_sbcs_sbasize
+        self._cpu_connected = True
 
     def exit_debug(self):
         """
@@ -177,6 +203,7 @@ class RV_JTAG():
 
         恢复 CPU 运行并退出调试状态
         """
+        self._require_link()
         self.dm.cpu_resume()
         self.dm.cpu_exit_debug()
 
@@ -187,6 +214,7 @@ class RV_JTAG():
         Returns:
             int: Hart ID 值（硬件线程标识符）
         """
+        self._require_link()
         reg = self.dm.read_core_reg(addr=CSR_MHARTID)
         jtag_log.debug(f"hartid: {reg}")
         return reg
@@ -201,6 +229,7 @@ class RV_JTAG():
                 1 - CPU 已复位（reset）
                 3 - CPU 正在运行（running）
         """
+        self._require_link()
         self.dm.dm_r_dmstatus()
         if self.dm.v_dmstatus_allhalted:
             return 0
@@ -208,6 +237,17 @@ class RV_JTAG():
             return 1
         if self.dm.v_dmstatus_allrunning:
             return 3
+        return None
+
+    def cpu_state_name(self):
+        state = self.cpu_state()
+        if state == 0:
+            return "halted"
+        if state == 1:
+            return "reset"
+        if state == 3:
+            return "running"
+        return "unknown"
 
     def cpu_halt(self, hartsello=0):
         """
@@ -216,6 +256,7 @@ class RV_JTAG():
         Args:
             hartsello: Hart 选择器低位，用于多核系统选择目标核心，默认为 0
         """
+        self._require_link()
         self.dm.cpu_halt(hartsello)
 
     def cpu_run(self, hartsello=0):
@@ -225,6 +266,7 @@ class RV_JTAG():
         Args:
             hartsello: Hart 选择器低位，用于多核系统选择目标核心，默认为 0
         """
+        self._require_link()
         self.dm.cpu_resume(hartsello)
 
     def cpu_assert_reset(self, hartsello=0):
@@ -234,6 +276,7 @@ class RV_JTAG():
         Args:
             hartsello: Hart 选择器低位，用于多核系统选择目标核心，默认为 0
         """
+        self._require_link()
         self.dm.cpu_assert_reset(hartsello)
 
     def cpu_deassert_reset(self, hartsello=0):
@@ -243,6 +286,7 @@ class RV_JTAG():
         Args:
             hartsello: Hart 选择器低位，用于多核系统选择目标核心，默认为 0
         """
+        self._require_link()
         self.dm.cpu_deassert_reset(hartsello)
 
     def cpu_reset_run(self, hartsello=0):
@@ -252,6 +296,7 @@ class RV_JTAG():
         Args:
             hartsello: Hart 选择器低位，用于多核系统选择目标核心，默认为 0
         """
+        self._require_link()
         self.dm.cpu_reset_run(hartsello)
 
     def cpu_reset_halt(self, hartsello=0):
@@ -261,6 +306,7 @@ class RV_JTAG():
         Args:
             hartsello: Hart 选择器低位，用于多核系统选择目标核心，默认为 0
         """
+        self._require_link()
         self.dm.cpu_reset_halt(hartsello)
 
     def read_core_reg(self, name):
@@ -273,6 +319,7 @@ class RV_JTAG():
         Returns:
             int: 寄存器值
         """
+        self._require_link()
         addr = self.CORE_REGS[name]
         reg = self.dm.read_core_reg(addr=addr)
         return reg
@@ -285,6 +332,7 @@ class RV_JTAG():
             name: 寄存器名称，如 'x0_zero', 'x1_ra', 'pc' 等
             data: 要写入的数据值
         """
+        self._require_link()
         addr = self.CORE_REGS[name]
         self.dm.write_core_reg(addr=addr, data=data)
 
@@ -298,6 +346,7 @@ class RV_JTAG():
         Returns:
             int: 寄存器值
         """
+        self._require_link()
         reg = self.dm.read_core_reg(addr=addr)
         return reg
 
@@ -309,6 +358,7 @@ class RV_JTAG():
             addr: 寄存器地址（CSR 地址或 GPR 编号）
             data: 要写入的数据值
         """
+        self._require_link()
         self.dm.write_core_reg(addr=addr, data=data)
 
     # @print_run_time
@@ -322,6 +372,7 @@ class RV_JTAG():
             addr: 内存地址（需要 4 字节对齐）
             data_list: 要写入的 32 位数据列表
         """
+        self._require_link()
         if not data_list:
             return
         if self.inf_sbasize:
@@ -343,6 +394,7 @@ class RV_JTAG():
         Returns:
             list: 32 位数据列表
         """
+        self._require_link()
         if rlen <= 0:
             return []
         if self.inf_sbasize:
@@ -361,6 +413,7 @@ class RV_JTAG():
             addr: 内存地址（需要 2 字节对齐）
             data_list: 要写入的 16 位数据列表
         """
+        self._require_link()
         if not data_list:
             return
         if self.inf_sbasize:
@@ -381,6 +434,7 @@ class RV_JTAG():
         Returns:
             list: 16 位数据列表
         """
+        self._require_link()
         if rlen <= 0:
             return []
         if self.inf_sbasize:
@@ -399,6 +453,7 @@ class RV_JTAG():
             addr: 内存地址（无对齐要求）
             data_list: 要写入的 8 位数据列表
         """
+        self._require_link()
         if not data_list:
             return
         if self.inf_sbasize:
@@ -419,6 +474,7 @@ class RV_JTAG():
         Returns:
             list: 8 位数据列表
         """
+        self._require_link()
         if rlen <= 0:
             return []
         if self.inf_sbasize:
@@ -639,6 +695,223 @@ class RV_JTAG():
         # 逐个写入地址-数据对
         for addr, data in addr_data_pairs:
             self.write_mem32(addr, [data])
+
+    def link_is_open(self):
+        return self.dm is not None
+
+    def open_device(self, **kwargs):
+        self.open_link(**kwargs)
+
+    def close_device(self):
+        self.close_link()
+
+    def init_jtag(self):
+        self.connet_cpu()
+
+    def connect_cpu(self):
+        self.connet_cpu()
+
+    def halt(self, hartsello=0):
+        self.cpu_halt(hartsello)
+
+    def run(self, hartsello=0):
+        self.cpu_run(hartsello)
+
+    def reset(self, hartsello=0, halt=False):
+        if halt:
+            self.cpu_reset_halt(hartsello)
+        else:
+            self.cpu_reset_run(hartsello)
+
+    def step(self):
+        return self.step_instruction()
+
+    def read_idcode(self):
+        self._require_link()
+        return self.dm.dm_r_idcode()
+
+    def read_csr(self, addr):
+        return self.read_core_reg_by_addr(addr)
+
+    def write_csr(self, addr, data):
+        self.write_core_reg_by_addr(addr, data)
+
+    def read_mem(self, address, length):
+        return bytes(self.read_bytes(address, length))
+
+    def write_mem(self, address, data):
+        if isinstance(data, (bytes, bytearray)):
+            payload = list(data)
+        else:
+            payload = list(data)
+        self.write_bytes(address, payload)
+
+    def get_pc(self):
+        return self.read_core_reg("pc")
+
+    def set_pc(self, value):
+        self.write_core_reg("pc", value)
+
+    def reset_and_halt(self, hartsello=0, timeout_ms=1000):
+        self.reset(hartsello=hartsello, halt=True)
+        return self.wait_halt(timeout_ms=timeout_ms)
+
+    def run_until_halt(self, timeout_ms=1000, poll_interval_ms=1, resume=True):
+        if timeout_ms < 0:
+            raise ValueError("timeout_ms must be >= 0")
+        if poll_interval_ms <= 0:
+            raise ValueError("poll_interval_ms must be > 0")
+
+        if resume:
+            self.run()
+
+        start_time = time.time()
+        halted = False
+        while (time.time() - start_time) * 1000 < timeout_ms:
+            if self.is_halted():
+                halted = True
+                break
+            time.sleep(poll_interval_ms / 1000.0)
+
+        elapsed_ms = int(round((time.time() - start_time) * 1000))
+        result = {
+            "halted": halted,
+            "elapsed_ms": elapsed_ms,
+            "timeout_ms": timeout_ms,
+        }
+        try:
+            result["pc"] = self.get_pc()
+        except Exception:
+            result["pc"] = None
+        return result
+
+    def verify_data(self, address, data, chunk_size=256):
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be > 0")
+        expected = bytes(data)
+        checked = 0
+        for offset in range(0, len(expected), chunk_size):
+            chunk = expected[offset:offset + chunk_size]
+            readback = self.read_mem(address + offset, len(chunk))
+            if readback != chunk:
+                mismatch_index = next(
+                    index for index, (actual, wanted) in enumerate(zip(readback, chunk)) if actual != wanted
+                )
+                return {
+                    "verified": False,
+                    "address": address,
+                    "failed_at": address + offset + mismatch_index,
+                    "expected": chunk[mismatch_index],
+                    "actual": readback[mismatch_index],
+                    "bytes_compared": checked + mismatch_index,
+                }
+            checked += len(chunk)
+
+        return {
+            "verified": True,
+            "address": address,
+            "bytes_compared": checked,
+        }
+
+    def program_data(self, address, data, chunk_size=256, verify=False):
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be > 0")
+
+        payload = bytes(data)
+        chunks_written = 0
+        for offset in range(0, len(payload), chunk_size):
+            chunk = payload[offset:offset + chunk_size]
+            self.write_mem(address + offset, chunk)
+            chunks_written += 1
+
+        result = {
+            "address": address,
+            "size": len(payload),
+            "chunks_written": chunks_written,
+        }
+        if verify:
+            result["verify"] = self.verify_data(address, payload, chunk_size=chunk_size)
+        return result
+
+    def load_image(
+        self,
+        path,
+        image_format=None,
+        base_address=None,
+        set_pc=False,
+        verify=False,
+        chunk_size=256,
+        halt=True,
+    ):
+        plan = load_image_file(path, image_format=image_format, base_address=base_address)
+
+        if halt and not self.is_halted():
+            self.halt()
+            self.wait_halt(timeout_ms=1000)
+
+        programmed_segments = []
+        for segment in plan.segments:
+            programmed_segments.append(
+                self.program_data(segment.address, segment.data, chunk_size=chunk_size, verify=verify)
+            )
+
+        if set_pc and plan.entry_point is not None:
+            self.set_pc(plan.entry_point)
+
+        result = plan.to_dict()
+        result["set_pc"] = bool(set_pc and plan.entry_point is not None)
+        result["verified"] = all(
+            item.get("verify", {}).get("verified", True) for item in programmed_segments
+        )
+        result["programmed_segments"] = programmed_segments
+        result["cpu_state"] = self.cpu_state_name()
+        try:
+            result["pc"] = self.get_pc()
+        except Exception:
+            result["pc"] = None
+        return result
+
+    def verify_image(self, path, image_format=None, base_address=None, chunk_size=256):
+        plan = load_image_file(path, image_format=image_format, base_address=base_address)
+        verifications = []
+        for segment in plan.segments:
+            verifications.append(self.verify_data(segment.address, segment.data, chunk_size=chunk_size))
+
+        result = plan.to_dict()
+        result["verified"] = all(item["verified"] for item in verifications)
+        result["verifications"] = verifications
+        return result
+
+    def read_core_regs_by_name(self, names):
+        return {name: self.read_core_reg(name) for name in names}
+
+    def get_status(self):
+        status = {
+            "link_open": self.link_is_open(),
+            "cpu_connected": self._cpu_connected,
+            "inf_manufld": self.inf_manufld,
+            "inf_sbasize": self.inf_sbasize,
+            "link_config": dict(self._last_link_config),
+        }
+        if self.link_is_open():
+            status["cpu_state"] = self.cpu_state_name()
+        return status
+
+    def get_debug_snapshot(self, register_names=None, include_hart_id=True):
+        if register_names is None:
+            register_names = ["pc", "x1_ra", "x2_sp", "x8_s0", "x10_a0", "x11_a1"]
+
+        snapshot = self.get_status()
+        if not self.link_is_open():
+            return snapshot
+
+        snapshot["registers"] = self.read_core_regs_by_name(register_names)
+        if include_hart_id:
+            try:
+                snapshot["hart_id"] = self.read_hard_id()
+            except Exception:
+                snapshot["hart_id"] = None
+        return snapshot
 
 
 if __name__ == '__main__':
